@@ -1,4 +1,4 @@
-﻿app Gpt4Free
+app Gpt4Free
 
 model Message {
     role: String

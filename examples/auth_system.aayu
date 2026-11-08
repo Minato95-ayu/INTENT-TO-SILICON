@@ -1,4 +1,4 @@
-﻿app AuthSystem
+app AuthSystem
 
 model User
     id Int

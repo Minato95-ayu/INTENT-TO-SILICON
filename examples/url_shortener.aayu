@@ -1,4 +1,4 @@
-﻿app URLShortener
+app URLShortener
 
 model Link
     id String

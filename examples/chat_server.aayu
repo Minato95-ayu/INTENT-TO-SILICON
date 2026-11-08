@@ -1,4 +1,4 @@
-﻿app ChatServer
+app ChatServer
 
 route "/ws/chat"
     websocket

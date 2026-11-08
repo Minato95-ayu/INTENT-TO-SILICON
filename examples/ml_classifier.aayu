@@ -1,4 +1,4 @@
-﻿app MLClassifier
+app MLClassifier
 
 action train_and_predict
     print("Loading dataset...")

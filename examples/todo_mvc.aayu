@@ -1,4 +1,4 @@
-﻿app TodoMVC
+app TodoMVC
 
 model Todo
     id Int

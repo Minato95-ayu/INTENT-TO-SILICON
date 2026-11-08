@@ -1,4 +1,4 @@
-﻿app DatabaseDemo
+app DatabaseDemo
 
 model User {
     name: String

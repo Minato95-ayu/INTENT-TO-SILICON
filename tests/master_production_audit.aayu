@@ -50,7 +50,7 @@ action main()
     let html = render(full_tree)
 
     assert_true(len(html) > 0, "UI HTML render string must be non-empty")
-    assert_true(contains([1], 1), "Collections contains check")
+    assert_true(contains("AAYU Silicon", "Silicon"), "String contains check")
     print("  ✓ Declarative widget tree rendered clean HTML:")
     print("    " + html)
 

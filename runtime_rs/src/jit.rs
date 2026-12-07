@@ -165,6 +165,7 @@ pub fn build_native_binary(bytecode: &[u8], constants: &[NanVal], strings: &[Str
 fn generate_c(bytecode: &[u8], constants: &[NanVal], strings: &[String], benchmark_timer: bool) -> String {
     let mut c = String::new();
     c.push_str("#include <stdio.h>\n");
+    c.push_str("#include <stdlib.h>\n");
     c.push_str("#include <stdint.h>\n");
     c.push_str("#include <stdbool.h>\n");
     c.push_str("#include <string.h>\n");
@@ -207,31 +208,83 @@ fn generate_c(bytecode: &[u8], constants: &[NanVal], strings: &[String], benchma
     c.push_str("    return true;\n");
     c.push_str("}\n\n");
 
-    c.push_str("static inline uint64_t box_int(int64_t v) { return TAG_INT | ((uint64_t)v & PAYLOAD); }\n");
-    c.push_str("static inline uint64_t box_float(double f) { union { double d; uint64_t u; } u; u.d = f; return u.u; }\n");
-    c.push_str("static inline uint64_t box_bool(bool b) { return TAG_BOOL | (b ? 1 : 0); }\n\n");
+    c.push_str(r#"
+static inline uint64_t box_int(int64_t v) { return TAG_INT | ((uint64_t)v & PAYLOAD); }
+static inline uint64_t box_float(double f) { union { double d; uint64_t u; } u; u.d = f; return u.u; }
+static inline uint64_t box_bool(bool b) { return TAG_BOOL | (b ? 1 : 0); }
+static inline uint64_t box_str(size_t idx) { return TAG_STR | ((uint64_t)idx & PAYLOAD); }
 
-    c.push_str("static inline uint64_t val_inc(uint64_t v) {\n");
-    c.push_str("    if (is_int(v)) return box_int(as_int(v) + 1);\n");
-    c.push_str("    if (is_float(v)) return box_float(as_float(v) + 1.0);\n");
-    c.push_str("    return box_int(as_int(v) + 1);\n");
-    c.push_str("}\n");
+static const char* string_pool[] = {
+"#);
+    for s in strings {
+        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r");
+        c.push_str(&format!("    \"{}\",\n", escaped));
+    }
+    c.push_str("    \"\"\n};\n");
+    c.push_str(&format!("static const size_t string_pool_count = {};\n", strings.len()));
+    c.push_str(r#"
+#define MAX_DYN_STRINGS 65536
+static char* dyn_strings[MAX_DYN_STRINGS];
+static size_t dyn_string_count = 0;
 
-    c.push_str("static inline uint64_t val_dec(uint64_t v) {\n");
-    c.push_str("    if (is_int(v)) return box_int(as_int(v) - 1);\n");
-    c.push_str("    if (is_float(v)) return box_float(as_float(v) - 1.0);\n");
-    c.push_str("    return box_int(as_int(v) - 1);\n");
-    c.push_str("}\n");
+static inline const char* get_str(uint64_t v) {
+    size_t idx = (size_t)(v & PAYLOAD);
+    if (idx < string_pool_count) return string_pool[idx];
+    size_t didx = idx - string_pool_count;
+    if (didx < dyn_string_count && dyn_strings[didx]) return dyn_strings[didx];
+    return "";
+}
 
-    c.push_str("static inline uint64_t val_add(uint64_t a, uint64_t b) {\n");
-    c.push_str("    if (is_int(a) && is_int(b)) return box_int(as_int(a) + as_int(b));\n");
-    c.push_str("    if (is_float(a) || is_float(b)) {\n");
-    c.push_str("        double fa = is_float(a) ? as_float(a) : (double)as_int(a);\n");
-    c.push_str("        double fb = is_float(b) ? as_float(b) : (double)as_int(b);\n");
-    c.push_str("        return box_float(fa + fb);\n");
-    c.push_str("    }\n");
-    c.push_str("    return box_int(as_int(a) + as_int(b));\n");
-    c.push_str("}\n");
+static inline const char* val_to_cstr(uint64_t v, char* buf, size_t cap) {
+    if (is_str(v)) return get_str(v);
+    if (is_int(v)) { snprintf(buf, cap, "%lld", (long long)as_int(v)); return buf; }
+    if (is_bool(v)) return (v & 1) ? "true" : "false";
+    if (is_null(v)) return "null";
+    if (is_float(v)) { snprintf(buf, cap, "%g", as_float(v)); return buf; }
+    snprintf(buf, cap, "%lld", (long long)as_int(v));
+    return buf;
+}
+
+static inline uint64_t val_inc(uint64_t v) {
+    if (is_int(v)) return box_int(as_int(v) + 1);
+    if (is_float(v)) return box_float(as_float(v) + 1.0);
+    return box_int(as_int(v) + 1);
+}
+
+static inline uint64_t val_dec(uint64_t v) {
+    if (is_int(v)) return box_int(as_int(v) - 1);
+    if (is_float(v)) return box_float(as_float(v) - 1.0);
+    return box_int(as_int(v) - 1);
+}
+
+static inline uint64_t val_add(uint64_t a, uint64_t b) {
+    if (is_str(a) || is_str(b)) {
+        char ba[64], bb[64];
+        const char* sa = val_to_cstr(a, ba, sizeof(ba));
+        const char* sb = val_to_cstr(b, bb, sizeof(bb));
+        size_t la = strlen(sa), lb = strlen(sb);
+        char* out = (char*)malloc(la + lb + 1);
+        if (!out) return box_str(0);
+        memcpy(out, sa, la);
+        memcpy(out + la, sb, lb);
+        out[la + lb] = '\0';
+        if (dyn_string_count < MAX_DYN_STRINGS) {
+            size_t idx = string_pool_count + dyn_string_count;
+            dyn_strings[dyn_string_count++] = out;
+            return box_str(idx);
+        }
+        free(out);
+        return box_str(0);
+    }
+    if (is_int(a) && is_int(b)) return box_int(as_int(a) + as_int(b));
+    if (is_float(a) || is_float(b)) {
+        double fa = is_float(a) ? as_float(a) : (double)as_int(a);
+        double fb = is_float(b) ? as_float(b) : (double)as_int(b);
+        return box_float(fa + fb);
+    }
+    return box_int(as_int(a) + as_int(b));
+}
+"#);
 
     c.push_str("static inline uint64_t val_sub(uint64_t a, uint64_t b) {\n");
     c.push_str("    if (is_int(a) && is_int(b)) return box_int(as_int(a) - as_int(b));\n");
@@ -275,6 +328,11 @@ fn generate_c(bytecode: &[u8], constants: &[NanVal], strings: &[String], benchma
     c.push_str("static inline bool val_eq(uint64_t a, uint64_t b) {\n");
     c.push_str("    if (is_int(a) && is_int(b)) return as_int(a) == as_int(b);\n");
     c.push_str("    if (is_float(a) && is_float(b)) return as_float(a) == as_float(b);\n");
+    c.push_str("    if (is_float(a) && is_int(b)) return as_float(a) == (double)as_int(b);\n");
+    c.push_str("    if (is_int(a) && is_float(b)) return (double)as_int(a) == as_float(b);\n");
+    c.push_str("    if (is_str(a) && is_str(b)) return strcmp(get_str(a), get_str(b)) == 0;\n");
+    c.push_str("    if (is_bool(a) && is_int(b)) return (a & 1) == (uint64_t)as_int(b);\n");
+    c.push_str("    if (is_int(a) && is_bool(b)) return (uint64_t)as_int(a) == (b & 1);\n");
     c.push_str("    return a == b;\n");
     c.push_str("}\n");
 
@@ -318,23 +376,15 @@ fn generate_c(bytecode: &[u8], constants: &[NanVal], strings: &[String], benchma
     c.push_str("    return as_int(a) >= as_int(b);\n");
     c.push_str("}\n\n");
 
-    // String Pool Table
-    c.push_str("static const char* string_pool[] = {\n");
-    for s in strings {
-        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r");
-        c.push_str(&format!("    \"{}\",\n", escaped));
-    }
-    c.push_str("    \"\"\n};\n");
-    c.push_str(&format!("static const size_t string_pool_count = {};\n\n", strings.len()));
-
     c.push_str("static void print_val(uint64_t v) {\n");
     c.push_str("    if (is_str(v)) {\n");
-    c.push_str("        size_t idx = (size_t)(v & PAYLOAD);\n");
-    c.push_str("        if (idx < string_pool_count) { printf(\"%s\\n\", string_pool[idx]); }\n");
+    c.push_str("        printf(\"%s\\n\", get_str(v));\n");
     c.push_str("    } else if (is_int(v)) {\n");
     c.push_str("        printf(\"%lld\\n\", (long long)as_int(v));\n");
     c.push_str("    } else if (is_bool(v)) {\n");
     c.push_str("        printf(\"%s\\n\", (v & 1) ? \"true\" : \"false\");\n");
+    c.push_str("    } else if (is_null(v)) {\n");
+    c.push_str("        printf(\"null\\n\");\n");
     c.push_str("    } else if (is_float(v)) {\n");
     c.push_str("        printf(\"%g\\n\", as_float(v));\n");
     c.push_str("    } else {\n");
@@ -554,4 +604,22 @@ fn generate_c(bytecode: &[u8], constants: &[NanVal], strings: &[String], benchma
 
     c.push_str("    return 0;\n}\n");
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_c_includes_string_concat_and_eq_runtime_support() {
+        let strings = vec!["Hello ".to_string(), "AAYU".to_string()];
+        let constants = vec![NanVal::string(0), NanVal::string(1)];
+        let bytecode = vec![0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 16, 81, 0xFF];
+        assert!(can_compile(&bytecode, &constants));
+        let c_src = generate_c(&bytecode, &constants, &strings, false);
+        assert!(c_src.contains("dyn_strings"));
+        assert!(c_src.contains("val_to_cstr"));
+        assert!(c_src.contains("if (is_str(a) || is_str(b))"));
+        assert!(c_src.contains("strcmp(get_str(a), get_str(b)) == 0"));
+    }
 }

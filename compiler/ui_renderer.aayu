@@ -215,7 +215,7 @@ let sample_page = {
                 },
                 {
                     "type": "Button",
-                    "props": {"href": "https://github.com/Ghrit-igl/INTENT-TO-SILICON"},
+                    "props": {"href": "https://github.com/Minato95-ayu/INTENT-TO-SILICON"},
                     "children": ["GitHub Repo"]
                 }
             ]

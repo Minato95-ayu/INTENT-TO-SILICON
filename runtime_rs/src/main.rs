@@ -532,6 +532,7 @@ fn run_disasm(input_file: &str) {
                 }
             }
             81 => { println!("  {:04X}: PRINT", op_pc); }
+            82 => { println!("  {:04X}: RESPOND", op_pc); }
             98 => { println!("  {:04X}: RET_VAL", op_pc); }
             128 => {
                 if pc + 2 <= len {
@@ -954,14 +955,67 @@ fn main() {
     }
 
     if cmd == "profile" {
-        if args.len() >= 3 {
-            std::env::set_var("AAYU_TARGET", &args[2]);
+        let target_arg = args.iter().skip(2).find(|a| !a.starts_with('-')).cloned();
+        if let Some(target_file) = target_arg {
+            let path = Path::new(&target_file);
+            if !path.exists() {
+                eprintln!("[AAYU Profile Error] Target file '{}' not found.", target_file);
+                std::process::exit(1);
+            }
+            println!("==================================================");
+            println!("     AAYU SILICON EXECUTION & MEMORY PROFILER     ");
+            println!("==================================================");
+            println!("Target:           {}", target_file);
+            let t_compile = std::time::Instant::now();
+            let raw_bc = match compiler::compile_file(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[AAYU Profile Error] Compilation failed:\n{}", e);
+                    std::process::exit(1);
+                }
+            };
+            let compile_us = t_compile.elapsed().as_micros();
+            let (strings, constants, bc) = match parse_bytecode_data(&raw_bc) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[AAYU Profile Error] Bytecode parse failed: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let mut vm = AayuVM::new(bc.clone(), constants.clone(), strings.clone());
+            if std::env::var("AAYU_SANDBOX").is_ok() {
+                vm.sandbox = true;
+            }
+            if let Err(e) = vm.validate() {
+                eprintln!("[AAYU Profile Error] Bytecode verification failed: {}", e);
+                std::process::exit(1);
+            }
+            println!("--------------------------------------------------");
+            println!("[Program Output]:");
+            let t_exec = std::time::Instant::now();
+            if let Err(e) = vm.run() {
+                eprintln!("[AAYU Profile Error] Execution failed: {}", e);
+                std::process::exit(1);
+            }
+            let exec_us = t_exec.elapsed().as_micros();
+            let live_heap = vm.memory.heap.iter().filter(|n| n.is_some()).count();
+            println!("--------------------------------------------------");
+            println!("Compile Time:     {} µs", compile_us);
+            println!("Execution Time:   {} µs ({:.3} ms)", exec_us, exec_us as f64 / 1000.0);
+            println!("Artifact Size:    {} bytes ({} bytecode op bytes)", raw_bc.len(), bc.len());
+            println!("Constant Pool:    {} constants | {} strings", constants.len(), strings.len());
+            println!(
+                "Heap Telemetry:   {} total allocs | {} live | {} free | GC threshold {}",
+                vm.memory.total_allocated, live_heap, vm.memory.free_list.len(), vm.memory.gc_threshold
+            );
+            println!("==================================================");
+            return;
         }
         let prof_tool = "tools/profiler.aayu";
         if Path::new(prof_tool).exists() {
             run_source_file(prof_tool, false);
         } else {
-            eprintln!("[AAYU Profile Error] Pure profiler tool not found at {}", prof_tool);
+            eprintln!("[AAYU Profile Error] Usage: aayu profile <file.aayu>");
             std::process::exit(1);
         }
         return;
@@ -1166,6 +1220,71 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn try_execute_compiled_route(
+    compiled_routes: &[(String, String, Vec<String>, Vec<NanVal>, Vec<u8>)],
+    compiled_paths: &std::collections::HashSet<String>,
+    req: &aayu_vm::net::HttpRequest,
+) -> Option<aayu_vm::net::HttpResponse> {
+    let path_matches = |pattern: &str, actual: &str| -> bool {
+        if pattern == actual {
+            return true;
+        }
+        let p_segs: Vec<&str> = pattern.trim_matches('/').split('/').collect();
+        let r_segs: Vec<&str> = actual.trim_matches('/').split('/').collect();
+        p_segs.len() == r_segs.len()
+            && p_segs.iter().zip(r_segs.iter()).all(|(ps, rs)| *ps == *rs || ps.starts_with(':'))
+    };
+
+    let req_method_upper = req.method.to_uppercase();
+    let matched_route = compiled_routes.iter().find(|(m, p, _, _, _)| {
+        let method_ok = *m == req_method_upper || (req_method_upper == "HEAD" && *m == "GET");
+        method_ok && path_matches(p, &req.path)
+    });
+
+    if let Some((_, _, strings, constants, bc)) = matched_route {
+        let mut route_vm = AayuVM::new(bc.clone(), constants.clone(), strings.clone());
+        route_vm.web_request_body = req.body.clone();
+        route_vm.web_request_method = req.method.clone();
+        route_vm.web_request_path = req.path.clone();
+        if std::env::var("AAYU_SANDBOX").is_ok() {
+            route_vm.sandbox = true;
+        }
+        match route_vm.run() {
+            Ok(()) => {
+                if let Some(body) = route_vm.respond_output {
+                    let trimmed = body.trim_start();
+                    let ct = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                        "application/json"
+                    } else if trimmed.starts_with('<') {
+                        "text/html; charset=utf-8"
+                    } else {
+                        "text/plain; charset=utf-8"
+                    };
+                    return Some(aayu_vm::net::HttpResponse {
+                        status: 200,
+                        content_type: ct.to_string(),
+                        body,
+                        raw_bytes: None,
+                    });
+                }
+            }
+            Err(e) => {
+                let err_json = format!(r#"{{"error":"Runtime Error","message":"{}"}}"#, json_escape(&e));
+                return Some(aayu_vm::net::HttpResponse::json(500, &err_json));
+            }
+        }
+    } else if compiled_paths.iter().any(|p| path_matches(p, &req.path)) {
+        let err_json = format!(
+            r#"{{"error":"Method Not Allowed","method":"{}","path":"{}"}}"#,
+            json_escape(&req.method),
+            json_escape(&req.path)
+        );
+        return Some(aayu_vm::net::HttpResponse::json(405, &err_json));
+    }
+
+    None
+}
+
     let is_https = args.contains(&"--https".to_string()) || args.contains(&"--ssl".to_string());
     let is_web = args.contains(&"--web".to_string()) || is_https;
     let mut custom_port: Option<u16> = None;
@@ -1234,8 +1353,21 @@ fn json_escape(s: &str) -> String {
     }
 
     if is_web {
+        let is_enterprise_portal = target_file.contains("enterprise_auth_portal");
         let content = std::fs::read_to_string(target_file).unwrap_or_default();
         let dynamic_routes = aayu_vm::net::extract_routes_from_source(&content);
+        let mut compiled_routes: Vec<(String, String, Vec<String>, Vec<NanVal>, Vec<u8>)> = Vec::new();
+        let mut compiled_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if target_file.ends_with(".aayu") || target_file.ends_with(".ay") || target_file.ends_with(".aa") {
+            if let Ok(raw_routes) = compiler::compile_web_routes(Path::new(target_file)) {
+                for (method, path, raw_bc) in raw_routes {
+                    if let Ok((strings, constants, bc)) = parse_bytecode_data(&raw_bc) {
+                        compiled_paths.insert(path.clone());
+                        compiled_routes.push((method, path, strings, constants, bc));
+                    }
+                }
+            }
+        }
 
         let server = if is_https {
             aayu_vm::net::HttpServer::new_https(port, cert_path, key_path)
@@ -1440,7 +1572,14 @@ fn json_escape(s: &str) -> String {
 
         let state_clone = app_state.clone();
         server.listen(move |req| {
-            // 1. Dynamic route match from source code has HIGHEST priority!
+            // 1. Live compiled AAYU route execution (evaluates real expressions, crypto, & actions)
+            if !(is_enterprise_portal && req.path != "/") {
+                if let Some(resp) = try_execute_compiled_route(&compiled_routes, &compiled_paths, &req) {
+                    return resp;
+                }
+            }
+
+            // 1b. Dynamic source-scraped route fallback (legacy/static portals)
             if let Some((content_type, body)) = dynamic_routes.get(&req.path) {
                 return aayu_vm::net::HttpResponse {
                     status: 200,
@@ -2066,7 +2205,7 @@ fn json_escape(s: &str) -> String {
                 }
             }
 
-            // 1. Dynamic route match from source code (e.g. route "/" returning HTML dashboard)
+            // 1b. Dynamic route match fallback from source code
             if let Some((content_type, body)) = dynamic_routes.get(&req.path) {
                 return aayu_vm::net::HttpResponse {
                     status: 200,

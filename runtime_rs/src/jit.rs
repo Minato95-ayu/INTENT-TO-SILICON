@@ -180,16 +180,33 @@ fn generate_c(bytecode: &[u8], constants: &[NanVal], strings: &[String], benchma
     c.push_str("#define TAG_BOOL   0x7FFA000000000000ULL\n");
     c.push_str("#define TAG_NULL   0x7FFB000000000000ULL\n");
     c.push_str("#define TAG_STR    0x7FFC000000000000ULL\n");
+    c.push_str("#define TAG_BIGINT 0x7FFF000000000000ULL\n");
     c.push_str("#define TAG_MASK   0xFFFF000000000000ULL\n");
-    c.push_str("#define PAYLOAD    0x0000FFFFFFFFFFFFULL\n\n");
+    c.push_str("#define PAYLOAD    0x0000FFFFFFFFFFFFULL\n");
+    c.push_str("#define MIN_BOXED_INT (-140737488355328LL)\n");
+    c.push_str("#define MAX_BOXED_INT 140737488355327LL\n\n");
+
+    c.push_str("#if defined(__SIZEOF_INT128__)\n");
+    c.push_str("typedef __int128 aayu_i128;\n");
+    c.push_str("typedef unsigned __int128 aayu_u128;\n");
+    c.push_str("#else\n");
+    c.push_str("typedef int64_t aayu_i128;\n");
+    c.push_str("typedef uint64_t aayu_u128;\n");
+    c.push_str("#endif\n\n");
+
+    c.push_str("static aayu_i128* dyn_bigints = NULL;\n");
+    c.push_str("static size_t dyn_bigint_count = 0;\n");
+    c.push_str("static size_t dyn_bigint_cap = 0;\n\n");
 
     c.push_str("static inline bool is_int(uint64_t v) { return (v & TAG_MASK) == TAG_INT; }\n");
     c.push_str("static inline bool is_bool(uint64_t v) { return (v & TAG_MASK) == TAG_BOOL; }\n");
     c.push_str("static inline bool is_null(uint64_t v) { return (v & TAG_MASK) == TAG_NULL; }\n");
     c.push_str("static inline bool is_str(uint64_t v) { return (v & TAG_MASK) == TAG_STR; }\n");
+    c.push_str("static inline bool is_bigint(uint64_t v) { return (v & TAG_MASK) == TAG_BIGINT; }\n");
+    c.push_str("static inline bool is_intlike(uint64_t v) { return is_int(v) || is_bigint(v); }\n");
     c.push_str("static inline bool is_float(uint64_t v) {\n");
     c.push_str("    uint64_t tag = v & TAG_MASK;\n");
-    c.push_str("    return tag != TAG_INT && tag != TAG_BOOL && tag != TAG_NULL && tag != TAG_STR;\n");
+    c.push_str("    return tag != TAG_INT && tag != TAG_BOOL && tag != TAG_NULL && tag != TAG_STR && tag != TAG_BIGINT;\n");
     c.push_str("}\n\n");
 
     c.push_str("static inline int64_t as_int(uint64_t v) {\n");
@@ -200,10 +217,58 @@ fn generate_c(bytecode: &[u8], constants: &[NanVal], strings: &[String], benchma
     c.push_str("    union { uint64_t u; double d; } u; u.u = v; return u.d;\n");
     c.push_str("}\n");
 
+    c.push_str("static inline aayu_i128 as_i128(uint64_t v) {\n");
+    c.push_str("    if (is_int(v)) return (aayu_i128)as_int(v);\n");
+    c.push_str("    if (is_bigint(v)) {\n");
+    c.push_str("        size_t idx = (size_t)(v & PAYLOAD);\n");
+    c.push_str("        if (idx < dyn_bigint_count) return dyn_bigints[idx];\n");
+    c.push_str("        return 0;\n");
+    c.push_str("    }\n");
+    c.push_str("    return (aayu_i128)as_int(v);\n");
+    c.push_str("}\n");
+
+    c.push_str("static inline double to_double(uint64_t v) {\n");
+    c.push_str("    if (is_float(v)) return as_float(v);\n");
+    c.push_str("    if (is_bigint(v)) return (double)as_i128(v);\n");
+    c.push_str("    return (double)as_int(v);\n");
+    c.push_str("}\n");
+
+    c.push_str("static inline uint64_t box_i128(aayu_i128 v) {\n");
+    c.push_str("    if (v >= (aayu_i128)MIN_BOXED_INT && v <= (aayu_i128)MAX_BOXED_INT) {\n");
+    c.push_str("        return TAG_INT | ((uint64_t)((int64_t)v) & PAYLOAD);\n");
+    c.push_str("    }\n");
+    c.push_str("    if (dyn_bigint_count >= dyn_bigint_cap) {\n");
+    c.push_str("        size_t new_cap = dyn_bigint_cap ? dyn_bigint_cap * 2 : 1024;\n");
+    c.push_str("        aayu_i128* next = (aayu_i128*)realloc(dyn_bigints, new_cap * sizeof(aayu_i128));\n");
+    c.push_str("        if (!next) return TAG_INT;\n");
+    c.push_str("        dyn_bigints = next;\n");
+    c.push_str("        dyn_bigint_cap = new_cap;\n");
+    c.push_str("    }\n");
+    c.push_str("    size_t idx = dyn_bigint_count++;\n");
+    c.push_str("    dyn_bigints[idx] = v;\n");
+    c.push_str("    return TAG_BIGINT | ((uint64_t)idx & PAYLOAD);\n");
+    c.push_str("}\n");
+
+    c.push_str("static inline const char* i128_to_cstr(aayu_i128 val, char* buf, size_t cap) {\n");
+    c.push_str("    if (cap < 2) { if (cap) buf[0] = '\\0'; return buf; }\n");
+    c.push_str("    if (val == 0) { buf[0] = '0'; buf[1] = '\\0'; return buf; }\n");
+    c.push_str("    char tmp[64];\n");
+    c.push_str("    size_t pos = 0;\n");
+    c.push_str("    bool neg = val < 0;\n");
+    c.push_str("    aayu_u128 u = neg ? (aayu_u128)(-(val + 1)) + 1 : (aayu_u128)val;\n");
+    c.push_str("    while (u > 0 && pos < sizeof(tmp)) { tmp[pos++] = (char)('0' + (u % 10)); u /= 10; }\n");
+    c.push_str("    size_t out = 0;\n");
+    c.push_str("    if (neg && out + 1 < cap) buf[out++] = '-';\n");
+    c.push_str("    while (pos > 0 && out + 1 < cap) buf[out++] = tmp[--pos];\n");
+    c.push_str("    buf[out] = '\\0';\n");
+    c.push_str("    return buf;\n");
+    c.push_str("}\n\n");
+
     c.push_str("static inline bool as_bool(uint64_t v) {\n");
     c.push_str("    if (is_bool(v)) return (v & 1) != 0;\n");
     c.push_str("    if (is_null(v)) return false;\n");
     c.push_str("    if (is_int(v)) return as_int(v) != 0;\n");
+    c.push_str("    if (is_bigint(v)) return as_i128(v) != 0;\n");
     c.push_str("    if (is_float(v)) { double f = as_float(v); return f != 0.0; }\n");
     c.push_str("    return true;\n");
     c.push_str("}\n\n");
@@ -238,6 +303,7 @@ static inline const char* get_str(uint64_t v) {
 static inline const char* val_to_cstr(uint64_t v, char* buf, size_t cap) {
     if (is_str(v)) return get_str(v);
     if (is_int(v)) { snprintf(buf, cap, "%lld", (long long)as_int(v)); return buf; }
+    if (is_bigint(v)) return i128_to_cstr(as_i128(v), buf, cap);
     if (is_bool(v)) return (v & 1) ? "true" : "false";
     if (is_null(v)) return "null";
     if (is_float(v)) { snprintf(buf, cap, "%g", as_float(v)); return buf; }
@@ -246,15 +312,25 @@ static inline const char* val_to_cstr(uint64_t v, char* buf, size_t cap) {
 }
 
 static inline uint64_t val_inc(uint64_t v) {
-    if (is_int(v)) return box_int(as_int(v) + 1);
+    if (is_int(v)) {
+        int64_t r = as_int(v) + 1;
+        if (r <= MAX_BOXED_INT) return TAG_INT | ((uint64_t)r & PAYLOAD);
+        return box_i128((aayu_i128)r);
+    }
+    if (is_bigint(v)) return box_i128(as_i128(v) + 1);
     if (is_float(v)) return box_float(as_float(v) + 1.0);
-    return box_int(as_int(v) + 1);
+    return box_i128(as_i128(v) + 1);
 }
 
 static inline uint64_t val_dec(uint64_t v) {
-    if (is_int(v)) return box_int(as_int(v) - 1);
+    if (is_int(v)) {
+        int64_t r = as_int(v) - 1;
+        if (r >= MIN_BOXED_INT) return TAG_INT | ((uint64_t)r & PAYLOAD);
+        return box_i128((aayu_i128)r);
+    }
+    if (is_bigint(v)) return box_i128(as_i128(v) - 1);
     if (is_float(v)) return box_float(as_float(v) - 1.0);
-    return box_int(as_int(v) - 1);
+    return box_i128(as_i128(v) - 1);
 }
 
 static inline uint64_t val_add(uint64_t a, uint64_t b) {
@@ -276,104 +352,90 @@ static inline uint64_t val_add(uint64_t a, uint64_t b) {
         free(out);
         return box_str(0);
     }
-    if (is_int(a) && is_int(b)) return box_int(as_int(a) + as_int(b));
-    if (is_float(a) || is_float(b)) {
-        double fa = is_float(a) ? as_float(a) : (double)as_int(a);
-        double fb = is_float(b) ? as_float(b) : (double)as_int(b);
-        return box_float(fa + fb);
+    if (is_int(a) && is_int(b)) {
+        int64_t r = as_int(a) + as_int(b);
+        if (r >= MIN_BOXED_INT && r <= MAX_BOXED_INT) return TAG_INT | ((uint64_t)r & PAYLOAD);
+        return box_i128((aayu_i128)r);
     }
-    return box_int(as_int(a) + as_int(b));
+    if (is_intlike(a) && is_intlike(b)) return box_i128(as_i128(a) + as_i128(b));
+    if (is_float(a) || is_float(b)) return box_float(to_double(a) + to_double(b));
+    return box_i128(as_i128(a) + as_i128(b));
 }
 "#);
 
     c.push_str("static inline uint64_t val_sub(uint64_t a, uint64_t b) {\n");
-    c.push_str("    if (is_int(a) && is_int(b)) return box_int(as_int(a) - as_int(b));\n");
-    c.push_str("    if (is_float(a) || is_float(b)) {\n");
-    c.push_str("        double fa = is_float(a) ? as_float(a) : (double)as_int(a);\n");
-    c.push_str("        double fb = is_float(b) ? as_float(b) : (double)as_int(b);\n");
-    c.push_str("        return box_float(fa - fb);\n");
+    c.push_str("    if (is_int(a) && is_int(b)) {\n");
+    c.push_str("        int64_t r = as_int(a) - as_int(b);\n");
+    c.push_str("        if (r >= MIN_BOXED_INT && r <= MAX_BOXED_INT) return TAG_INT | ((uint64_t)r & PAYLOAD);\n");
+    c.push_str("        return box_i128((aayu_i128)r);\n");
     c.push_str("    }\n");
-    c.push_str("    return box_int(as_int(a) - as_int(b));\n");
+    c.push_str("    if (is_intlike(a) && is_intlike(b)) return box_i128(as_i128(a) - as_i128(b));\n");
+    c.push_str("    if (is_float(a) || is_float(b)) return box_float(to_double(a) - to_double(b));\n");
+    c.push_str("    return box_i128(as_i128(a) - as_i128(b));\n");
     c.push_str("}\n");
 
     c.push_str("static inline uint64_t val_mul(uint64_t a, uint64_t b) {\n");
-    c.push_str("    if (is_int(a) && is_int(b)) return box_int(as_int(a) * as_int(b));\n");
-    c.push_str("    if (is_float(a) || is_float(b)) {\n");
-    c.push_str("        double fa = is_float(a) ? as_float(a) : (double)as_int(a);\n");
-    c.push_str("        double fb = is_float(b) ? as_float(b) : (double)as_int(b);\n");
-    c.push_str("        return box_float(fa * fb);\n");
-    c.push_str("    }\n");
-    c.push_str("    return box_int(as_int(a) * as_int(b));\n");
+    c.push_str("    if (is_intlike(a) && is_intlike(b)) return box_i128(as_i128(a) * as_i128(b));\n");
+    c.push_str("    if (is_float(a) || is_float(b)) return box_float(to_double(a) * to_double(b));\n");
+    c.push_str("    return box_i128(as_i128(a) * as_i128(b));\n");
     c.push_str("}\n");
 
     c.push_str("static inline uint64_t val_div(uint64_t a, uint64_t b) {\n");
-    c.push_str("    if (is_int(a) && is_int(b)) {\n");
-    c.push_str("        int64_t ib = as_int(b);\n");
-    c.push_str("        return box_int(ib != 0 ? as_int(a) / ib : 0);\n");
+    c.push_str("    if (is_intlike(a) && is_intlike(b)) {\n");
+    c.push_str("        aayu_i128 ib = as_i128(b);\n");
+    c.push_str("        return box_i128(ib != 0 ? as_i128(a) / ib : 0);\n");
     c.push_str("    }\n");
     c.push_str("    if (is_float(a) || is_float(b)) {\n");
-    c.push_str("        double fa = is_float(a) ? as_float(a) : (double)as_int(a);\n");
-    c.push_str("        double fb = is_float(b) ? as_float(b) : (double)as_int(b);\n");
-    c.push_str("        return box_float(fb != 0.0 ? fa / fb : 0.0);\n");
+    c.push_str("        double fb = to_double(b);\n");
+    c.push_str("        return box_float(fb != 0.0 ? to_double(a) / fb : 0.0);\n");
     c.push_str("    }\n");
-    c.push_str("    int64_t ib = as_int(b);\n");
-    c.push_str("    return box_int(ib != 0 ? as_int(a) / ib : 0);\n");
+    c.push_str("    aayu_i128 ib = as_i128(b);\n");
+    c.push_str("    return box_i128(ib != 0 ? as_i128(a) / ib : 0);\n");
     c.push_str("}\n");
 
     c.push_str("static inline uint64_t val_mod(uint64_t a, uint64_t b) {\n");
-    c.push_str("    int64_t ib = as_int(b);\n");
-    c.push_str("    return box_int(ib != 0 ? as_int(a) % ib : 0);\n");
+    c.push_str("    aayu_i128 ib = as_i128(b);\n");
+    c.push_str("    return box_i128(ib != 0 ? as_i128(a) % ib : 0);\n");
     c.push_str("}\n");
 
     c.push_str("static inline bool val_eq(uint64_t a, uint64_t b) {\n");
     c.push_str("    if (is_int(a) && is_int(b)) return as_int(a) == as_int(b);\n");
+    c.push_str("    if (is_intlike(a) && is_intlike(b)) return as_i128(a) == as_i128(b);\n");
     c.push_str("    if (is_float(a) && is_float(b)) return as_float(a) == as_float(b);\n");
-    c.push_str("    if (is_float(a) && is_int(b)) return as_float(a) == (double)as_int(b);\n");
-    c.push_str("    if (is_int(a) && is_float(b)) return (double)as_int(a) == as_float(b);\n");
+    c.push_str("    if (is_float(a) && is_intlike(b)) return as_float(a) == to_double(b);\n");
+    c.push_str("    if (is_intlike(a) && is_float(b)) return to_double(a) == as_float(b);\n");
     c.push_str("    if (is_str(a) && is_str(b)) return strcmp(get_str(a), get_str(b)) == 0;\n");
-    c.push_str("    if (is_bool(a) && is_int(b)) return (a & 1) == (uint64_t)as_int(b);\n");
-    c.push_str("    if (is_int(a) && is_bool(b)) return (uint64_t)as_int(a) == (b & 1);\n");
+    c.push_str("    if (is_bool(a) && is_intlike(b)) return (aayu_i128)(a & 1) == as_i128(b);\n");
+    c.push_str("    if (is_intlike(a) && is_bool(b)) return as_i128(a) == (aayu_i128)(b & 1);\n");
     c.push_str("    return a == b;\n");
     c.push_str("}\n");
 
     c.push_str("static inline bool val_lt(uint64_t a, uint64_t b) {\n");
     c.push_str("    if (is_int(a) && is_int(b)) return as_int(a) < as_int(b);\n");
-    c.push_str("    if (is_float(a) || is_float(b)) {\n");
-    c.push_str("        double fa = is_float(a) ? as_float(a) : (double)as_int(a);\n");
-    c.push_str("        double fb = is_float(b) ? as_float(b) : (double)as_int(b);\n");
-    c.push_str("        return fa < fb;\n");
-    c.push_str("    }\n");
-    c.push_str("    return as_int(a) < as_int(b);\n");
+    c.push_str("    if (is_intlike(a) && is_intlike(b)) return as_i128(a) < as_i128(b);\n");
+    c.push_str("    if (is_float(a) || is_float(b)) return to_double(a) < to_double(b);\n");
+    c.push_str("    return as_i128(a) < as_i128(b);\n");
     c.push_str("}\n");
 
     c.push_str("static inline bool val_gt(uint64_t a, uint64_t b) {\n");
     c.push_str("    if (is_int(a) && is_int(b)) return as_int(a) > as_int(b);\n");
-    c.push_str("    if (is_float(a) || is_float(b)) {\n");
-    c.push_str("        double fa = is_float(a) ? as_float(a) : (double)as_int(a);\n");
-    c.push_str("        double fb = is_float(b) ? as_float(b) : (double)as_int(b);\n");
-    c.push_str("        return fa > fb;\n");
-    c.push_str("    }\n");
-    c.push_str("    return as_int(a) > as_int(b);\n");
+    c.push_str("    if (is_intlike(a) && is_intlike(b)) return as_i128(a) > as_i128(b);\n");
+    c.push_str("    if (is_float(a) || is_float(b)) return to_double(a) > to_double(b);\n");
+    c.push_str("    return as_i128(a) > as_i128(b);\n");
     c.push_str("}\n");
 
     c.push_str("static inline bool val_lte(uint64_t a, uint64_t b) {\n");
     c.push_str("    if (is_int(a) && is_int(b)) return as_int(a) <= as_int(b);\n");
-    c.push_str("    if (is_float(a) || is_float(b)) {\n");
-    c.push_str("        double fa = is_float(a) ? as_float(a) : (double)as_int(a);\n");
-    c.push_str("        double fb = is_float(b) ? as_float(b) : (double)as_int(b);\n");
-    c.push_str("        return fa <= fb;\n");
-    c.push_str("    }\n");
-    c.push_str("    return as_int(a) <= as_int(b);\n");
+    c.push_str("    if (is_intlike(a) && is_intlike(b)) return as_i128(a) <= as_i128(b);\n");
+    c.push_str("    if (is_float(a) || is_float(b)) return to_double(a) <= to_double(b);\n");
+    c.push_str("    return as_i128(a) <= as_i128(b);\n");
     c.push_str("}\n");
 
     c.push_str("static inline bool val_gte(uint64_t a, uint64_t b) {\n");
     c.push_str("    if (is_int(a) && is_int(b)) return as_int(a) >= as_int(b);\n");
-    c.push_str("    if (is_float(a) || is_float(b)) {\n");
-    c.push_str("        double fa = is_float(a) ? as_float(a) : (double)as_int(a);\n");
-    c.push_str("        double fb = is_float(b) ? as_float(b) : (double)as_int(b);\n");
-    c.push_str("        return fa >= fb;\n");
-    c.push_str("    }\n");
-    c.push_str("    return as_int(a) >= as_int(b);\n");
+    c.push_str("    if (is_intlike(a) && is_intlike(b)) return as_i128(a) >= as_i128(b);\n");
+    c.push_str("    if (is_float(a) || is_float(b)) return to_double(a) >= to_double(b);\n");
+    c.push_str("    return as_i128(a) >= as_i128(b);\n");
     c.push_str("}\n\n");
 
     c.push_str("static void print_val(uint64_t v) {\n");
@@ -381,6 +443,9 @@ static inline uint64_t val_add(uint64_t a, uint64_t b) {
     c.push_str("        printf(\"%s\\n\", get_str(v));\n");
     c.push_str("    } else if (is_int(v)) {\n");
     c.push_str("        printf(\"%lld\\n\", (long long)as_int(v));\n");
+    c.push_str("    } else if (is_bigint(v)) {\n");
+    c.push_str("        char buf[64];\n");
+    c.push_str("        printf(\"%s\\n\", i128_to_cstr(as_i128(v), buf, sizeof(buf)));\n");
     c.push_str("    } else if (is_bool(v)) {\n");
     c.push_str("        printf(\"%s\\n\", (v & 1) ? \"true\" : \"false\");\n");
     c.push_str("    } else if (is_null(v)) {\n");
@@ -515,16 +580,16 @@ static inline uint64_t val_add(uint64_t a, uint64_t b) {
                 let const_idx = ((bytecode[ip + 1] as usize) << 8) | bytecode[ip + 2] as usize;
                 let target = ((bytecode[ip + 3] as usize) << 8) | bytecode[ip + 4] as usize;
                 ip += 5;
-                let limit = if const_idx < constants.len() { constants[const_idx].as_int() } else { 0 };
-                c.push_str(&format!("    if (as_int(globals[{}]) >= {}LL) goto L_{};\n", slot, limit, target));
+                let bits = if const_idx < constants.len() { constants[const_idx].0 } else { NanVal::int(0).0 };
+                c.push_str(&format!("    if (val_gte(globals[{}], 0x{:016X}ULL)) goto L_{};\n", slot, bits, target));
             }
             37 => {
                 let slot = bytecode[ip] as usize;
                 let const_idx = ((bytecode[ip + 1] as usize) << 8) | bytecode[ip + 2] as usize;
                 let target = ((bytecode[ip + 3] as usize) << 8) | bytecode[ip + 4] as usize;
                 ip += 5;
-                let limit = if const_idx < constants.len() { constants[const_idx].as_int() } else { 0 };
-                c.push_str(&format!("    if (as_int(locals[{}]) >= {}LL) goto L_{};\n", slot, limit, target));
+                let bits = if const_idx < constants.len() { constants[const_idx].0 } else { NanVal::int(0).0 };
+                c.push_str(&format!("    if (val_gte(locals[{}], 0x{:016X}ULL)) goto L_{};\n", slot, bits, target));
             }
             32 => {
                 let offset = ((bytecode[ip] as usize) << 8) | bytecode[ip + 1] as usize;
@@ -621,5 +686,88 @@ mod tests {
         assert!(c_src.contains("val_to_cstr"));
         assert!(c_src.contains("if (is_str(a) || is_str(b))"));
         assert!(c_src.contains("strcmp(get_str(a), get_str(b)) == 0"));
+    }
+
+    #[test]
+    fn generate_c_supports_bigint_promotion_and_arithmetic() {
+        let constants = vec![NanVal::int((1i64 << 47) - 1), NanVal::int(1)];
+        let bytecode = vec![0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 16, 81, 0xFF];
+        assert!(can_compile(&bytecode, &constants));
+        let c_src = generate_c(&bytecode, &constants, &[], false);
+        assert!(c_src.contains("TAG_BIGINT 0x7FFF000000000000ULL"));
+        assert!(c_src.contains("box_i128"));
+        assert!(c_src.contains("i128_to_cstr"));
+        assert!(c_src.contains("MAX_BOXED_INT 140737488355327LL"));
+    }
+
+    #[test]
+    fn array_push_and_method_dot_push_execute_in_vm() {
+        let src = r#"
+let a = [1, 2]
+push(a, 3)
+a.push(4)
+append(a, 5)
+respond len(a)
+"#;
+        let raw_bc = crate::compiler::compile(src).expect("compile push/append");
+        let (strings, constants, bc) = crate::vm::parse_bytecode_data(&raw_bc).expect("parse bc");
+        let mut vm = crate::vm::AayuVM::new(bc, constants, strings);
+        vm.validate().expect("validate push bytecode");
+        vm.run().expect("run push bytecode");
+        assert_eq!(vm.respond_output.as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn sandbox_blocks_read_file_and_metadata_builtins() {
+        for call in [r#"read_file("README.md")"#, r#"file_mtime("README.md")"#, r#"file_size("README.md")"#] {
+            let src = format!("let r = {}\n", call);
+            let raw_bc = crate::compiler::compile(&src).expect("compile sandbox probe");
+            let (strings, constants, bc) = crate::vm::parse_bytecode_data(&raw_bc).expect("parse bc");
+            let mut vm = crate::vm::AayuVM::new(bc, constants, strings);
+            vm.sandbox = true;
+            vm.validate().expect("validate probe");
+            let err = vm.run().expect_err("expected sandbox rejection");
+            assert!(err.contains("Sandbox Security Violation"), "unexpected err: {}", err);
+        }
+    }
+
+    #[test]
+    fn respond_opcode_serializes_live_dict_json_with_request_body() {
+        let src = r#"
+let h = crypto_sha256(request_body())
+respond { "digest": h, "ok": true, "method": request_method() }
+"#;
+        let raw_bc = crate::compiler::compile(src).expect("compile web respond");
+        let (strings, constants, bc) = crate::vm::parse_bytecode_data(&raw_bc).expect("parse bc");
+        let mut vm = crate::vm::AayuVM::new(bc, constants, strings);
+        vm.web_request_body = "hello-aayu".to_string();
+        vm.web_request_method = "POST".to_string();
+        vm.web_request_path = "/api/test".to_string();
+        vm.validate().expect("validate respond bytecode");
+        vm.run().expect("run respond");
+        let out = vm.respond_output.expect("respond output");
+        assert!(out.contains(r#""ok": true"#), "got: {}", out);
+        assert!(out.contains(r#""method": "POST""#), "got: {}", out);
+        assert!(out.contains(r#""digest": ""#) && !out.contains("crypto_sha256"), "got: {}", out);
+    }
+
+    #[test]
+    fn vibe_server_routes_compile_and_execute_live() {
+        let p = std::path::Path::new("../tests/vibe_server.aayu");
+        let routes = crate::compiler::compile_web_routes(p).expect("compile_web_routes");
+        assert_eq!(routes.len(), 2, "expected GET /api/status and POST /api/create_event");
+        for (m, rp, raw_bc) in &routes {
+            let (strings, constants, bc) = crate::vm::parse_bytecode_data(raw_bc).expect("parse bc");
+            let mut vm = crate::vm::AayuVM::new(bc, constants, strings);
+            vm.web_request_method = m.clone();
+            vm.web_request_path = rp.clone();
+            vm.web_request_body = "event_alpha".to_string();
+            vm.validate().expect("validate route vm");
+            vm.run().expect("run route vm");
+            let out = vm.respond_output.clone().expect("respond_output must be Some");
+            assert!(!out.contains("new_id"), "un-evaluated new_id in {}", out);
+        }
+        let apex = crate::compiler::compile_web_routes(std::path::Path::new("../examples/sovereign_apex_portal.aayu")).expect("apex");
+        assert_eq!(apex.len(), 4);
     }
 }

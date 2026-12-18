@@ -795,6 +795,7 @@ fn disassemble_bytecode(strings: &[String], constants: &[NanVal], bytecode: &[u8
                 }
             }
             81 => { out.push_str(&format!("  0x{:04X}: PRINT\n", op_pc)); }
+            82 => { out.push_str(&format!("  0x{:04X}: RESPOND\n", op_pc)); }
             98 => { out.push_str(&format!("  0x{:04X}: RET_VAL\n", op_pc)); }
             128 => {
                 if pc + 2 <= len {
@@ -851,6 +852,16 @@ fn heal_aayu_syntax(code: &str) -> (String, Vec<String>) {
                 line.replace_range(pos..pos + 9, "action ");
                 changes.push(format!("Line {}: Replaced JS 'function' with AAYU 'action'", line_num + 1));
             }
+        } else if trimmed.starts_with("var ") {
+            if let Some(pos) = line.find("var ") {
+                line.replace_range(pos..pos + 4, "let ");
+                changes.push(format!("Line {}: Replaced JS 'var' with AAYU 'let'", line_num + 1));
+            }
+        } else if trimmed.starts_with("const ") {
+            if let Some(pos) = line.find("const ") {
+                line.replace_range(pos..pos + 6, "let ");
+                changes.push(format!("Line {}: Replaced JS 'const' with AAYU 'let'", line_num + 1));
+            }
         }
 
         // 3. Printing leaks: console.log, println!, printf
@@ -867,14 +878,17 @@ fn heal_aayu_syntax(code: &str) -> (String, Vec<String>) {
             changes.push(format!("Line {}: Replaced 'printf()' with 'print()'", line_num + 1));
         }
 
-        // 4. Trailing colon on declarations / if / while
+        // 4. Trailing colon or opening brace on declarations / control headers
         let current_trimmed = line.trim_end().to_string();
-        if current_trimmed.ends_with(':') {
+        if current_trimmed.ends_with(':') || current_trimmed.ends_with('{') {
             let t = current_trimmed.trim();
-            if t.starts_with("action ") || t.starts_with("if ") || t.starts_with("elif ") || t.starts_with("else") || t.starts_with("while ") || t.starts_with("for ") {
-                if let Some(last_pos) = line.rfind(':') {
+            let is_header = t.starts_with("action ") || t.starts_with("if ") || t.starts_with("elif ") || t.starts_with("else") || t.starts_with("while ") || t.starts_with("for ");
+            if is_header {
+                if let Some(last_pos) = line.rfind(|c| c == ':' || c == '{') {
+                    let ch = line.as_bytes()[last_pos] as char;
                     line.remove(last_pos);
-                    changes.push(format!("Line {}: Removed trailing colon ':' from statement", line_num + 1));
+                    line = line.trim_end().to_string();
+                    changes.push(format!("Line {}: Removed trailing '{}' from block header", line_num + 1, ch));
                 }
             }
         }

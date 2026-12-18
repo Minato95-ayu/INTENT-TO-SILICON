@@ -428,7 +428,7 @@ impl Emitter {
             }
             Statement::Respond(expr) => {
                 self.emit_expression(expr);
-                self.bytecode.push(81); // PRINT
+                self.bytecode.push(82); // RESPOND
             }
             Statement::Route { .. } => {}
             Statement::Model { .. } => {}
@@ -635,7 +635,7 @@ impl Emitter {
                     "len" | "type" | "typeof" | "platform" | "arch" | "env_get" |
                     "read_file" | "write_file" | "time_micros" | "time_us" | "time_ms" |
                     "file_mtime" | "file_size" | "sleep_ms" | "os_exec" | "sys_command" |
-                    "dict_keys" | "keys" | "str_contains" | "contains" | "str_starts_with" | "starts_with" | "str_ends_with" | "ends_with" | "str_find" | "str_index_of" | "index_of" | "str_split" | "split" | "str_trim" | "trim" | "str_lower" | "to_lower" | "str_upper" | "to_upper" | "str_replace" | "replace" | "cli_args" | "args" |
+                    "push" | "append" | "request_body" | "request_method" | "request_path" | "dict_keys" | "keys" | "str_contains" | "contains" | "str_starts_with" | "starts_with" | "str_ends_with" | "ends_with" | "str_find" | "str_index_of" | "index_of" | "str_split" | "split" | "str_trim" | "trim" | "str_lower" | "to_lower" | "str_upper" | "to_upper" | "str_replace" | "replace" | "cli_args" | "args" |
                     "tensor" | "tensor_create" | "tensor_zeros" | "tensor_ones" | "tensor_randn" |
                     "tensor_matmul" | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_div" |
                     "tensor_scale" | "tensor_relu" | "tensor_gelu" | "tensor_sigmoid" |

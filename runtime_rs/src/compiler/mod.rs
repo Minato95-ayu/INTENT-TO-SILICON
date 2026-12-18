@@ -19,6 +19,186 @@ pub fn compile_file(path: &Path) -> Result<Vec<u8>, String> {
     compile_ast(&ast)
 }
 
+pub fn compile_web_routes(path: &Path) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+    let ast = expand_file(path, None, &mut HashSet::new(), &mut HashSet::new())?;
+    let mut prelude = Vec::new();
+    let mut route_defs = Vec::new();
+    for stmt in ast {
+        match stmt {
+            parser::Statement::Route { path: rpath, handlers } => {
+                route_defs.push((rpath, handlers));
+            }
+            parser::Statement::Print(_) | parser::Statement::Run(_) => {}
+            parser::Statement::Expr(parser::Expr::Call { ref callee, .. })
+                if callee == "main" || callee.ends_with(".start") => {}
+            other => prelude.push(other),
+        }
+    }
+    let mut compiled = Vec::new();
+    for (rpath, handlers) in route_defs {
+        for (method, body) in handlers {
+            let mut route_ast = prelude.clone();
+            let has_request_var = route_ast.iter().any(|s| matches!(s, parser::Statement::Let { name, .. } if name == "request"))
+                || body.iter().any(|s| matches!(s, parser::Statement::Let { name, .. } if name == "request"));
+            if !has_request_var {
+                route_ast.push(parser::Statement::Let {
+                    name: "request".to_string(),
+                    value: parser::Expr::Dict(vec![
+                        (parser::Expr::StringLiteral("body".to_string()), parser::Expr::Call { callee: "request_body".to_string(), args: vec![] }),
+                        (parser::Expr::StringLiteral("method".to_string()), parser::Expr::Call { callee: "request_method".to_string(), args: vec![] }),
+                        (parser::Expr::StringLiteral("path".to_string()), parser::Expr::Call { callee: "request_path".to_string(), args: vec![] }),
+                    ]),
+                });
+            }
+            route_ast.extend(body);
+            if let Ok(bc) = compile_ast(&route_ast) {
+                compiled.push((method.to_uppercase(), rpath.clone(), bc));
+            }
+        }
+    }
+    Ok(compiled)
+}
+
+fn collect_symbols_for_lowering(stmts: &[parser::Statement], actions: &mut HashSet<String>, vars: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            parser::Statement::Action { name, args, body } => {
+                actions.insert(name.clone());
+                for a in args {
+                    vars.insert(a.clone());
+                }
+                collect_symbols_for_lowering(body, actions, vars);
+            }
+            parser::Statement::Let { name, .. } | parser::Statement::State { name, .. } | parser::Statement::Assignment { name, .. } => {
+                vars.insert(name.clone());
+            }
+            parser::Statement::While { body, .. } | parser::Statement::Page { body, .. } => {
+                collect_symbols_for_lowering(body, actions, vars);
+            }
+            parser::Statement::If { then_branch, else_branch, .. } => {
+                collect_symbols_for_lowering(then_branch, actions, vars);
+                collect_symbols_for_lowering(else_branch, actions, vars);
+            }
+            parser::Statement::Route { handlers, .. } => {
+                for (_, body) in handlers {
+                    collect_symbols_for_lowering(body, actions, vars);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn receiver_path_to_expr(recv_path: &str, vars: &HashSet<String>) -> parser::Expr {
+    use parser::Expr;
+    if vars.contains(recv_path) {
+        return Expr::Variable(recv_path.to_string());
+    }
+    let parts: Vec<&str> = recv_path.split('.').collect();
+    let mut split_idx = 1;
+    for end in (1..=parts.len()).rev() {
+        let prefix = parts[..end].join(".");
+        if vars.contains(&prefix) {
+            split_idx = end;
+            break;
+        }
+    }
+    let mut expr = Expr::Variable(parts[..split_idx].join("."));
+    for seg in &parts[split_idx..] {
+        expr = Expr::Index {
+            object: Box::new(expr),
+            key: Box::new(Expr::StringLiteral((*seg).to_string())),
+        };
+    }
+    expr
+}
+
+fn lower_method_expr(expr: parser::Expr, actions: &HashSet<String>, vars: &HashSet<String>) -> parser::Expr {
+    use parser::Expr;
+    match expr {
+        Expr::Call { callee, args } => {
+            let mut lowered_args: Vec<Expr> = args.into_iter().map(|a| lower_method_expr(a, actions, vars)).collect();
+            if !actions.contains(&callee) {
+                if let Some((recv_path, method)) = callee.rsplit_once('.') {
+                    if (method == "push" || method == "append") && !recv_path.is_empty() {
+                        let mut new_args = Vec::with_capacity(lowered_args.len() + 1);
+                        new_args.push(receiver_path_to_expr(recv_path, vars));
+                        new_args.append(&mut lowered_args);
+                        return Expr::Call {
+                            callee: method.to_string(),
+                            args: new_args,
+                        };
+                    }
+                }
+            }
+            Expr::Call { callee, args: lowered_args }
+        }
+        Expr::Unary { op, expr } => Expr::Unary { op, expr: Box::new(lower_method_expr(*expr, actions, vars)) },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(lower_method_expr(*left, actions, vars)),
+            op,
+            right: Box::new(lower_method_expr(*right, actions, vars)),
+        },
+        Expr::Array(items) => Expr::Array(items.into_iter().map(|i| lower_method_expr(i, actions, vars)).collect()),
+        Expr::Dict(entries) => Expr::Dict(entries.into_iter().map(|(k, v)| (lower_method_expr(k, actions, vars), lower_method_expr(v, actions, vars))).collect()),
+        Expr::Index { object, key } => Expr::Index {
+            object: Box::new(lower_method_expr(*object, actions, vars)),
+            key: Box::new(lower_method_expr(*key, actions, vars)),
+        },
+        other => other,
+    }
+}
+
+fn lower_method_stmt(stmt: parser::Statement, actions: &HashSet<String>, vars: &HashSet<String>) -> parser::Statement {
+    use parser::Statement;
+    match stmt {
+        Statement::Let { name, value } => Statement::Let { name, value: lower_method_expr(value, actions, vars) },
+        Statement::State { name, value } => Statement::State { name, value: lower_method_expr(value, actions, vars) },
+        Statement::Assignment { name, value } => Statement::Assignment { name, value: lower_method_expr(value, actions, vars) },
+        Statement::SubscriptAssignment { object, key, value } => Statement::SubscriptAssignment {
+            object: lower_method_expr(object, actions, vars),
+            key: lower_method_expr(key, actions, vars),
+            value: lower_method_expr(value, actions, vars),
+        },
+        Statement::While { cond, body } => Statement::While {
+            cond: lower_method_expr(cond, actions, vars),
+            body: body.into_iter().map(|s| lower_method_stmt(s, actions, vars)).collect(),
+        },
+        Statement::If { cond, then_branch, else_branch } => Statement::If {
+            cond: lower_method_expr(cond, actions, vars),
+            then_branch: then_branch.into_iter().map(|s| lower_method_stmt(s, actions, vars)).collect(),
+            else_branch: else_branch.into_iter().map(|s| lower_method_stmt(s, actions, vars)).collect(),
+        },
+        Statement::Print(e) => Statement::Print(lower_method_expr(e, actions, vars)),
+        Statement::Respond(e) => Statement::Respond(lower_method_expr(e, actions, vars)),
+        Statement::Return(Some(e)) => Statement::Return(Some(lower_method_expr(e, actions, vars))),
+        Statement::Expr(e) => Statement::Expr(lower_method_expr(e, actions, vars)),
+        Statement::Action { name, args, body } => {
+            let mut inner_vars = vars.clone();
+            for a in &args {
+                inner_vars.insert(a.clone());
+            }
+            Statement::Action {
+                name,
+                args,
+                body: body.into_iter().map(|s| lower_method_stmt(s, actions, &inner_vars)).collect(),
+            }
+        }
+        Statement::Route { path, handlers } => Statement::Route {
+            path,
+            handlers: handlers.into_iter().map(|(m, b)| (m, b.into_iter().map(|s| lower_method_stmt(s, actions, vars)).collect())).collect(),
+        },
+        other => other,
+    }
+}
+
+fn lower_method_calls_ast(ast: &[parser::Statement]) -> Vec<parser::Statement> {
+    let mut actions = HashSet::new();
+    let mut vars = HashSet::new();
+    collect_symbols_for_lowering(ast, &mut actions, &mut vars);
+    ast.iter().cloned().map(|s| lower_method_stmt(s, &actions, &vars)).collect()
+}
+
 fn parse_source(source: &str) -> Result<Vec<parser::Statement>, String> {
     let mut lexer = lexer::Lexer::new(source);
     let tokens = lexer.tokenize();
@@ -32,9 +212,10 @@ fn parse_source(source: &str) -> Result<Vec<parser::Statement>, String> {
 }
 
 fn compile_ast(ast: &[parser::Statement]) -> Result<Vec<u8>, String> {
-    validate_supported(ast)?;
+    let lowered_ast = lower_method_calls_ast(ast);
+    validate_supported(&lowered_ast)?;
     let mut emitter = emitter::Emitter::new();
-    let (bytecode, constants, strings, num_constants) = emitter.emit(ast);
+    let (bytecode, constants, strings, num_constants) = emitter.emit(&lowered_ast);
     if bytecode.len() > u16::MAX as usize {
         return Err("compiled code exceeds the current 65535-byte address limit".into());
     }
@@ -303,9 +484,12 @@ fn validate_supported(statements: &[parser::Statement]) -> Result<(), String> {
             Expr::Call { callee, args } => {
                 if callee == "len" {
                     if args.len() != 1 { return Err("len() expects exactly one argument".into()); }
+                } else if callee == "push" || callee == "append" {
+                    if args.len() != 2 { return Err(format!("{}() expects (array, value)", callee)); }
                 } else if !matches!(callee.as_str(),
                     "print" | "respond" | "hash_str" | "type" | "typeof" | "platform" | "arch" | "env_get" |
                     "read_file" | "write_file" | "time_micros" | "time_us" | "time_ms" | "file_mtime" | "file_size" | "sleep_ms" | "os_exec" | "sys_command" | "append" | "push" |
+                    "request_body" | "request_method" | "request_path" |
                     "dict_keys" | "keys" | "str_contains" | "contains" | "str_starts_with" | "starts_with" | "str_ends_with" | "ends_with" | "str_find" | "str_index_of" | "index_of" | "str_split" | "split" | "str_trim" | "trim" | "str_lower" | "to_lower" | "str_upper" | "to_upper" | "str_replace" | "replace" | "cli_args" | "args" |
                     "tensor" | "tensor_create" | "tensor_zeros" | "tensor_ones" | "tensor_randn" |
                     "tensor_matmul" | "tensor_add" | "tensor_sub" | "tensor_mul" | "tensor_div" |

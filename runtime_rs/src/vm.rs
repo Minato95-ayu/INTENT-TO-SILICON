@@ -149,6 +149,10 @@ pub struct AayuVM {
     pub btree_dbs: Vec<crate::btree::BTreeDb>,
     pub state: std::collections::HashMap<String, NanVal>,
     pub sandbox: bool,
+    pub respond_output: Option<String>,
+    pub web_request_body: String,
+    pub web_request_method: String,
+    pub web_request_path: String,
 }
 
 struct CallFrame {
@@ -179,6 +183,62 @@ impl AayuVM {
             btree_dbs: Vec::new(),
             state: std::collections::HashMap::new(),
             sandbox: false,
+            respond_output: None,
+            web_request_body: String::new(),
+            web_request_method: String::new(),
+            web_request_path: String::new(),
+        }
+    }
+
+    pub fn format_nanval_http(&self, val: NanVal, nested: bool) -> String {
+        fn escape_json_str(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+
+        if val.is_string() && val.as_string_idx() < self.string_heap.len() {
+            let s = &self.string_heap[val.as_string_idx()];
+            if nested { escape_json_str(s) } else { s.clone() }
+        } else if val.is_bigint() {
+            if let crate::memory::HeapObject::ABigInt(bi) = self.memory.get(val.as_bigint_idx()) {
+                bi.to_string()
+            } else {
+                format!("{}", val)
+            }
+        } else if val.is_array() {
+            if let crate::memory::HeapObject::AArray(arr) = self.memory.get(val.as_array_idx()) {
+                let items: Vec<String> = arr.iter().map(|e| self.format_nanval_http(*e, true)).collect();
+                format!("[{}]", items.join(", "))
+            } else {
+                "[]".to_string()
+            }
+        } else if val.is_dict() {
+            if let crate::memory::HeapObject::ADict(dict) = self.memory.get(val.as_dict_idx()) {
+                let mut pairs: Vec<(&String, &NanVal)> = dict.iter().collect();
+                pairs.sort_by(|a, b| a.0.cmp(b.0));
+                let rendered: Vec<String> = pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{}: {}", escape_json_str(k), self.format_nanval_http(*v, true)))
+                    .collect();
+                format!("{{{}}}", rendered.join(", "))
+            } else {
+                "{}".to_string()
+            }
+        } else {
+            format!("{}", val)
         }
     }
 
@@ -556,7 +616,7 @@ impl AayuVM {
                     }
                     pc += 2;
                 }
-                81 => {} // PRINT
+                81 | 82 => {} // PRINT / RESPOND
                 128 => { // BUILD_DICT (2 bytes)
                     if pc + 2 > len {
                         return Err(format!("Truncated operand for BUILD_DICT at offset {}", op_pc));
@@ -754,7 +814,7 @@ impl AayuVM {
                     53 => { pc += 2; }
                     54 => { pc += 2; }
                     55 => { pc += 2; }
-                    81 => { // PRINT: pops 1
+                    81 | 82 => { // PRINT / RESPOND: pops 1
                         depth -= 1;
                     }
                     128 => { // BUILD_DICT (2 bytes: num_pairs)
@@ -1611,6 +1671,42 @@ impl AayuVM {
                             let arr_idx = self.allocate_heap(crate::memory::HeapObject::AArray(val_args));
                             self.stack[self.sp] = NanVal::array(arr_idx);
                             self.sp += 1;
+                        } else if func_name == "push" || func_name == "append" {
+                            if argc < 2 {
+                                return Err(format!("{}() requires (array, value) arguments", func_name));
+                            }
+                            let val = self.stack[self.sp - 1];
+                            let target = self.stack[self.sp - 2];
+                            self.sp -= argc + 1;
+                            if target.is_array() {
+                                if let crate::memory::HeapObject::AArray(arr) = self.memory.get_mut(target.as_array_idx()) {
+                                    arr.push(val);
+                                } else {
+                                    return Err(format!("{}() target is not an array", func_name));
+                                }
+                                self.stack[self.sp] = target;
+                            } else {
+                                return Err(format!("{}() expects an array as its first argument", func_name));
+                            }
+                            self.sp += 1;
+                        } else if func_name == "request_body" {
+                            self.sp -= argc + 1;
+                            let idx = self.string_heap.len();
+                            self.string_heap.push(self.web_request_body.clone());
+                            self.stack[self.sp] = NanVal::string(idx);
+                            self.sp += 1;
+                        } else if func_name == "request_method" {
+                            self.sp -= argc + 1;
+                            let idx = self.string_heap.len();
+                            self.string_heap.push(self.web_request_method.clone());
+                            self.stack[self.sp] = NanVal::string(idx);
+                            self.sp += 1;
+                        } else if func_name == "request_path" {
+                            self.sp -= argc + 1;
+                            let idx = self.string_heap.len();
+                            self.string_heap.push(self.web_request_path.clone());
+                            self.stack[self.sp] = NanVal::string(idx);
+                            self.sp += 1;
                         } else if func_name == "type" || func_name == "typeof" {
                             let a = if argc > 0 { self.stack[self.sp - 1] } else { NanVal::null() };
                             let type_name = if a.is_int() || a.is_bigint() {
@@ -1666,6 +1762,9 @@ impl AayuVM {
                             }
                             self.sp += 1;
                         } else if func_name == "read_file" {
+                            if self.sandbox {
+                                return Err("[AAYU Sandbox Security Violation]: 'read_file' is prohibited in sandboxed execution mode.".into());
+                            }
                             let path = if argc > 0 {
                                 let p = self.stack[self.sp - 1];
                                 if p.is_string() && p.as_string_idx() < self.string_heap.len() {
@@ -1718,6 +1817,9 @@ impl AayuVM {
                             self.stack[self.sp] = NanVal::int(millis);
                             self.sp += 1;
                         } else if func_name == "file_mtime" {
+                            if self.sandbox {
+                                return Err("[AAYU Sandbox Security Violation]: 'file_mtime' is prohibited in sandboxed execution mode.".into());
+                            }
                             let path = if argc > 0 {
                                 let p = self.stack[self.sp - 1];
                                 if p.is_string() && p.as_string_idx() < self.string_heap.len() {
@@ -1733,6 +1835,9 @@ impl AayuVM {
                             self.stack[self.sp] = NanVal::int(mtime);
                             self.sp += 1;
                         } else if func_name == "file_size" {
+                            if self.sandbox {
+                                return Err("[AAYU Sandbox Security Violation]: 'file_size' is prohibited in sandboxed execution mode.".into());
+                            }
                             let path = if argc > 0 {
                                 let p = self.stack[self.sp - 1];
                                 if p.is_string() && p.as_string_idx() < self.string_heap.len() {
@@ -2567,6 +2672,19 @@ impl AayuVM {
                         self.tensor_heap[val.as_tensor_idx()].print();
                     } else {
                         println!("{}", val);
+                    }
+                    continue;
+                }
+                82 => { // RESPOND
+                    let val = self.stack[self.sp - 1];
+                    self.sp -= 1;
+                    let formatted = self.format_nanval_http(val, false);
+                    if !self.web_request_method.is_empty() {
+                        self.respond_output = Some(formatted);
+                        break;
+                    } else {
+                        println!("{}", formatted);
+                        self.respond_output = Some(formatted);
                     }
                     continue;
                 }
